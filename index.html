@@ -256,7 +256,8 @@ body *{display:none!important}
     </div>
     <div id="loginErro" style="font-size:12.5px;color:#DC2626;min-height:18px;margin-bottom:8px;text-align:center"></div>
     <button id="loginBtn" onclick="tentarLogin()" style="width:100%;padding:13px;background:#1253A4;color:#fff;border:none;border-radius:11px;font-size:15px;font-weight:700;cursor:pointer;font-family:-apple-system,sans-serif">Entrar</button>
-    <div style="text-align:center;margin-top:14px;font-size:11px;color:#94A3B8">Acesso restrito — use seu e-mail cadastrado</div>
+    <button id="loginRecoverBtn" onclick="recuperarSenha()" style="width:100%;padding:10px;margin-top:10px;background:transparent;color:#1253A4;border:none;font-size:13px;font-weight:700;cursor:pointer">Esqueci minha senha</button>
+    <div style="text-align:center;margin-top:8px;font-size:11px;color:#94A3B8">Acesso restrito — use seu e-mail cadastrado</div>
   </div>
 </div>
 <!-- ─────────────────────────────────────────────────────── -->
@@ -568,70 +569,144 @@ var SB_TOKEN = null;
 var SB_ID    = null;
 // ────────────────────────────────────────────────────────────
 
-async function sbLogin(email, senha) {
-  var res = await fetch(SB_URL + '/auth/v1/token?grant_type=password', {
-    method: 'POST',
-    headers: { 'apikey': SB_KEY, 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email: email, password: senha })
-  });
-  var data = await res.json();
-  if (data.access_token) {
-    SB_TOKEN = data.access_token;
-    try { localStorage.setItem('sb_token_star', SB_TOKEN); } catch(e){}
-    return { ok: true };
-  }
-  return { ok: false, erro: data.error_description || 'Usuário ou senha incorretos' };
+function sbFetch(url, options) {
+  options = options || {};
+  var controller = ('AbortController' in window) ? new AbortController() : null;
+  var timer = controller ? setTimeout(function(){ controller.abort(); }, 12000) : null;
+  if (controller) options.signal = controller.signal;
+  return fetch(url, options).finally(function(){ if (timer) clearTimeout(timer); });
 }
-
-async function sbVerificarToken() {
-  var token = ''; try { token = localStorage.getItem('sb_token_star') || ''; } catch(e){}
-  if (!token) return false;
-  var res = await fetch(SB_URL + '/auth/v1/user', {
-    headers: { 'apikey': SB_KEY, 'Authorization': 'Bearer ' + token }
-  });
-  if (res.ok) { SB_TOKEN = token; return true; }
-  try { localStorage.removeItem('sb_token_star'); } catch(e){}
+function sbMensagemErro(data, status) {
+  var raw = (data && (data.error_description || data.msg || data.message || data.error)) || '';
+  var code = (data && (data.error_code || data.code)) || '';
+  var texto = (code + ' ' + raw).toLowerCase();
+  if (texto.indexOf('invalid login credentials') >= 0 || texto.indexOf('invalid_credentials') >= 0) return 'E-mail ou senha incorretos. Confira os dados ou use “Esqueci minha senha”.';
+  if (texto.indexOf('email not confirmed') >= 0) return 'E-mail ainda não confirmado. Confirme o cadastro no Supabase ou peça um novo link.';
+  if (status === 429 || texto.indexOf('rate limit') >= 0) return 'Muitas tentativas em pouco tempo. Aguarde alguns minutos e tente novamente.';
+  if (status >= 500) return 'O serviço de login está indisponível no momento. Se persistir, verifique se o projeto Supabase está pausado.';
+  return raw || 'Não foi possível entrar. Tente novamente.';
+}
+function sbErroRede(e) {
+  if (e && e.name === 'AbortError') return 'O login demorou demais para responder. Verifique a internet e se o projeto Supabase está ativo.';
+  return 'Não foi possível conectar ao serviço de login. Verifique a internet; se persistir, o projeto Supabase pode estar pausado ou indisponível.';
+}
+function sbGuardarSessao(data) {
+  SB_TOKEN = data.access_token || '';
+  try {
+    localStorage.setItem('sb_token_star', SB_TOKEN);
+    if (data.refresh_token) localStorage.setItem('sb_refresh_star', data.refresh_token);
+  } catch(e) {}
+}
+function sbLimparSessao() {
+  SB_TOKEN = '';
+  try { localStorage.removeItem('sb_token_star'); localStorage.removeItem('sb_refresh_star'); } catch(e) {}
+}
+async function sbLogin(email, senha) {
+  try {
+    var res = await sbFetch(SB_URL + '/auth/v1/token?grant_type=password', {
+      method: 'POST',
+      headers: { 'apikey': SB_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: email, password: senha })
+    });
+    var data = await res.json().catch(function(){ return {}; });
+    if (res.ok && data.access_token) { sbGuardarSessao(data); return { ok: true }; }
+    return { ok: false, erro: sbMensagemErro(data, res.status) };
+  } catch(e) {
+    return { ok: false, erro: sbErroRede(e) };
+  }
+}
+async function sbRenovarToken() {
+  var refresh = '';
+  try { refresh = localStorage.getItem('sb_refresh_star') || ''; } catch(e) {}
+  if (!refresh) return false;
+  try {
+    var res = await sbFetch(SB_URL + '/auth/v1/token?grant_type=refresh_token', {
+      method: 'POST',
+      headers: { 'apikey': SB_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refresh_token: refresh })
+    });
+    var data = await res.json().catch(function(){ return {}; });
+    if (res.ok && data.access_token) { sbGuardarSessao(data); return true; }
+  } catch(e) {}
+  sbLimparSessao();
   return false;
 }
-
+async function sbVerificarToken() {
+  var token = '';
+  try { token = localStorage.getItem('sb_token_star') || ''; } catch(e) {}
+  if (!token) return sbRenovarToken();
+  try {
+    var res = await sbFetch(SB_URL + '/auth/v1/user', {
+      headers: { 'apikey': SB_KEY, 'Authorization': 'Bearer ' + token }
+    });
+    if (res.ok) { SB_TOKEN = token; return true; }
+    if (res.status === 401 || res.status === 403) return sbRenovarToken();
+    return false;
+  } catch(e) {
+    return false;
+  }
+}
 function sbLogout() {
-  SB_TOKEN = null; SB_ID = null;
-  try { localStorage.removeItem('sb_token_star'); localStorage.removeItem('sb_id_estrela'); } catch(e){}
+  sbLimparSessao();
   mostrarLogin();
 }
-
 function mostrarLogin() {
   document.getElementById('loginOverlay').style.display = 'flex';
   document.getElementById('header').style.display = 'none';
   document.getElementById('content').style.display = 'none';
 }
-
 function mostrarPainel() {
   document.getElementById('loginOverlay').style.display = 'none';
   document.getElementById('header').style.display = '';
   document.getElementById('content').style.display = '';
 }
-
+async function recuperarSenha() {
+  var email = document.getElementById('loginEmail').value.trim();
+  var errEl = document.getElementById('loginErro');
+  var btnEl = document.getElementById('loginRecoverBtn');
+  if (!email) { errEl.style.color = '#DC2626'; errEl.textContent = 'Digite seu e-mail para receber o link de recuperação.'; return; }
+  btnEl.disabled = true; btnEl.textContent = 'Enviando...'; errEl.textContent = '';
+  try {
+    var res = await sbFetch(SB_URL + '/auth/v1/recover', {
+      method: 'POST',
+      headers: { 'apikey': SB_KEY, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ email: email })
+    });
+    var data = await res.json().catch(function(){ return {}; });
+    if (!res.ok) throw new Error(sbMensagemErro(data, res.status));
+    errEl.style.color = '#15803D';
+    errEl.textContent = 'Se o e-mail estiver cadastrado, você receberá um link para redefinir a senha.';
+  } catch(e) {
+    errEl.style.color = '#DC2626';
+    errEl.textContent = (e && e.message && e.message.indexOf('fetch') < 0) ? e.message : sbErroRede(e);
+  } finally {
+    btnEl.disabled = false; btnEl.textContent = 'Esqueci minha senha';
+  }
+}
 async function tentarLogin() {
   var email = document.getElementById('loginEmail').value.trim();
   var senha = document.getElementById('loginSenha').value;
   var errEl = document.getElementById('loginErro');
   var btnEl = document.getElementById('loginBtn');
-  if (!email || !senha) { errEl.textContent = 'Preencha e-mail e senha.'; return; }
-  btnEl.textContent = 'Entrando...'; btnEl.disabled = true; errEl.textContent = '';
-  var result = await sbLogin(email, senha);
-  btnEl.textContent = 'Entrar'; btnEl.disabled = false;
-  if (result.ok) {
-    mostrarPainel();
-    await sbLoad();
-    render();
-    var fields = {anProblema:'problema',anCausaRaiz:'causaRaiz',anOQueFoi:'oQueFoi',anProposta:'proposta',anResponsavel:'responsavel',anAcaoPendente:'acaoPendente'};
-    Object.keys(fields).forEach(function(id){var el=document.getElementById(id);if(el&&S.analise[fields[id]])el.value=S.analise[fields[id]];});
-  } else {
-    errEl.textContent = result.erro;
+  if (!email || !senha) { errEl.style.color = '#DC2626'; errEl.textContent = 'Preencha e-mail e senha.'; return; }
+  btnEl.textContent = 'Entrando...'; btnEl.disabled = true; errEl.textContent = ''; errEl.style.color = '#DC2626';
+  try {
+    var result = await sbLogin(email, senha);
+    if (result.ok) {
+      mostrarPainel();
+      await sbLoad();
+      render();
+      var fields = {anProblema:'problema',anCausaRaiz:'causaRaiz',anOQueFoi:'oQueFoi',anProposta:'proposta',anResponsavel:'responsavel',anAcaoPendente:'acaoPendente'};
+      Object.keys(fields).forEach(function(id){ var el=document.getElementById(id); if(el && S.analise[fields[id]]) el.value=S.analise[fields[id]]; });
+    } else {
+      errEl.textContent = result.erro;
+    }
+  } catch(e) {
+    errEl.textContent = sbErroRede(e);
+  } finally {
+    btnEl.textContent = 'Entrar'; btnEl.disabled = false;
   }
 }
-
 async function sbSave() {
   if (!SB_TOKEN) return;
   var obsEl  = document.getElementById('procObs');
